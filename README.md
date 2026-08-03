@@ -2,7 +2,7 @@
 
 **Metadata for Nix: embed, query, and strip it on any expression.**
 
-`nix-meta` embeds metadata as an attribute set under a `_meta` marker in a Nix expression, then traverses the expression to find, update, or remove it.
+`nix-meta` embeds metadata as an attribute set under a `_meta` marker in a Nix expression and traverses the expression to find, update, or remove it.
 
 Built on [nix-ast](https://github.com/z1-0/nix-ast).
 
@@ -22,6 +22,24 @@ Built on [nix-ast](https://github.com/z1-0/nix-ast).
 
 ## API
 
+The examples below use `meta` for `nix-meta.lib`.
+
+### Where `_meta` lives
+
+Only nodes with bindings can carry `_meta`: attribute sets and `let` expressions. `nix-meta` peels off wrapper expressions (`with`, `assert`, lambdas) until it finds a container:
+
+| Expression                       | Metadata container                                                 |
+| -------------------------------- | ------------------------------------------------------------------ |
+| `{ a = 1; }`                     | the set itself                                                     |
+| `let x = 1; in { a = 1; }`       | the inner set                                                      |
+| `let _meta = ...; in { a = 1; }` | the `let` itself                                                   |
+| `let x = 1; in 42`               | the `let` itself (fallback)                                        |
+| `with p; { a = 1; }`             | the inner set                                                      |
+| `with p; 42`                     | none: `get` returns `null`, `set`/`remove` leave the AST untouched |
+| `x: 42`                          | none                                                               |
+
+A `let` is a fallback container because an unused binding is harmless. `with p; 42` has nowhere to attach a binding without changing its meaning.
+
 ### get
 
 ```
@@ -30,7 +48,7 @@ get :: pkgs -> [AST] -> [a | null]
 
 For each AST, find and evaluate the first `_meta` binding.
 
-Returns one element per input AST, in the same order. `null` where an AST has no `_meta`.
+`get` returns one element per input AST, in the same order: `null` where an AST has no `_meta`.
 
 ```nix
 meta.lib.get pkgs [ ast1 ast2 ]
@@ -43,9 +61,9 @@ meta.lib.get pkgs [ ast1 ast2 ]
 set :: a -> AST -> AST
 ```
 
-Attach metadata to an AST. If metadata already exists, it is replaced.
+Attach metadata to an AST. If the AST already has `_meta`, `set` replaces it.
 
-Returns the AST with metadata embedded.
+`set` returns the AST with the metadata embedded.
 
 ```nix
 meta.lib.set { version = "1.0"; author = "me"; } ast
@@ -59,6 +77,8 @@ remove :: AST -> AST
 ```
 
 Remove the first `_meta` binding from an AST.
+
+If a `let` expression loses its last binding this way, `remove` drops the `let` and returns its body (an empty `let ... in` is not valid Nix).
 
 ```nix
 meta.lib.remove ast
@@ -76,6 +96,8 @@ meta.lib.remove ast
 ```nix
 let
   inherit (nix-meta) parse get;
+  # pkgs is any nixpkgs package set (parse/eval use IFD)
+  pkgs = nixpkgs.legacyPackages.${builtins.currentSystem};
 
   asts = parse pkgs [
     ./maintainers/alice.nix   # { _meta = { email = "alice@email.com"; }; outputs = { ... }; }
