@@ -2,63 +2,75 @@
 
 let
   inherit (nix-ast.lib) eval match syntax toAST;
-  inherit (syntax) mkNamedVar mkStaticKey isStaticKey;
+  inherit (syntax) mkNamedVar mkStaticKey isStaticKey isLet;
 
   KEY = "_meta";
 
   isMetaBinding =
     binding:
     match binding {
-      NamedVar =
-        { attrPath, ... }:
-        if attrPath == [] then false else
-        let
+      NamedVar = { attrPath, ... }:
+        attrPath != []
+        && (let
           h = builtins.head attrPath;
         in
-        isStaticKey h && h.contents == KEY;
+        isStaticKey h && h.contents == KEY);
       _ = _: false;
     };
 
-  hasMeta = node: builtins.any isMetaBinding node.bindings;
+  # Value of the first `_meta` binding in a container node (null if none)
+  firstMeta =
+    node:
+    let
+      metas = builtins.filter isMetaBinding node.bindings;
+    in
+    if metas == [] then null else (builtins.head metas).value;
 
-  updateMeta =
+  # Replace existing `_meta` bindings, or append a new one
+  setMeta =
     metaAST: node:
-    node
-    // {
+    let
       bindings = map (b: if isMetaBinding b then b // { value = metaAST; } else b) node.bindings;
+    in
+    node // {
+      bindings =
+        if builtins.any isMetaBinding bindings then bindings
+        else bindings ++ [ (mkNamedVar [ (mkStaticKey KEY) ] metaAST) ];
     };
 
-  insertMeta =
-    metaAST: node:
-    node // { bindings = node.bindings ++ [ (mkNamedVar [ (mkStaticKey KEY) ] metaAST) ]; };
-
-  # Passthrough and restructuring helper for wrappers
-  processWrapper =
-    ast: body:
-    let
-      res = findTopContainerCtx body;
-    in
-    if res == null then null else [ (builtins.elemAt res 0) (x: ast // { body = (builtins.elemAt res 1) x; }) ];
-
-  # Peels one wrapper layer to find the top-level metadata container
+  # Peels wrapper layers (let/with/assert/abs) down to the metadata container.
+  # Returns { node, restructure } where restructure re-wraps the result.
   findTopContainerCtx =
     ast:
+    let
+      identity = { node = ast; restructure = x: x; };
+
+      # Peel one layer: look through the body, then re-wrap in `ast`
+      processWrapper = body:
+        let res = findTopContainerCtx body; in
+        if res == null then null
+        else { node = res.node; restructure = x: ast // { body = res.restructure x; }; };
+    in
     match ast {
-      Set = _: [ ast (x: x) ];
+      Set = _: identity;
 
+      # A Let is a container only when it already holds `_meta`;
+      # otherwise peel down, falling back to the Let itself
       Let = { body, ... }:
-        if hasMeta ast then
-          [ ast (x: x) ]
-        else
-          let res = processWrapper ast body; in
-          if res == null then [ ast (x: x) ] else res;
+        if builtins.any isMetaBinding ast.bindings then identity
+        else let res = processWrapper body; in if res == null then identity else res;
 
-      With = { body, ... }: processWrapper ast body;
-      Assert = { body, ... }: processWrapper ast body;
-      Abs = { body, ... }: processWrapper ast body;
+      With = { body, ... }: processWrapper body;
+      Assert = { body, ... }: processWrapper body;
+      Abs = { body, ... }: processWrapper body;
 
       _ = _: null;
     };
+
+  # Apply f to the top-level metadata container and rebuild the wrappers
+  withContainer = ast: f:
+    let ctx = findTopContainerCtx ast; in
+    if ctx == null then ast else ctx.restructure (f ctx.node);
 in
 
 nix-ast.lib // {
@@ -75,14 +87,8 @@ nix-ast.lib // {
     let
       # Extract _meta nodes from all ASTs (null if absent)
       metas = map (ast:
-        let
-          found = findTopContainerCtx ast;
-        in
-        if found == null then null else
-        let
-          metaBindings = builtins.filter isMetaBinding (builtins.elemAt found 0).bindings;
-        in
-        if metaBindings == [] then null else (builtins.head metaBindings).value
+        let ctx = findTopContainerCtx ast; in
+        if ctx == null then null else firstMeta ctx.node
       ) asts;
 
       # Filter out non-null nodes for batch eval
@@ -111,23 +117,7 @@ nix-ast.lib // {
     # Type
     set :: a -> AST -> AST
   */
-  set =
-    meta: ast:
-    let
-      found = findTopContainerCtx ast;
-    in
-    if found != null then
-      let
-        node = builtins.elemAt found 0;
-        replace = builtins.elemAt found 1;
-        metaAST = toAST meta;
-      in
-      if hasMeta node then
-        replace (updateMeta metaAST node)
-      else
-        replace (insertMeta metaAST node)
-    else
-      ast;
+  set = meta: ast: withContainer ast (node: setMeta (toAST meta) node);
 
   /**
     Remove the first `_meta` binding in the AST.
@@ -137,20 +127,10 @@ nix-ast.lib // {
   */
   remove =
     ast:
-    let
-      found = findTopContainerCtx ast;
-    in
-    if found != null then
-      let
-        node = builtins.elemAt found 0;
-        replace = builtins.elemAt found 1;
-        newBindings = builtins.filter (b: !isMetaBinding b) node.bindings;
-      in
+    withContainer ast (node:
+      let newBindings = builtins.filter (b: !isMetaBinding b) node.bindings; in
       # Safety: if a Let expression loses all bindings, return its body directly to avoid an empty "let in"
-      if node.tag == "Let" && newBindings == [] then
-        replace node.body
-      else
-        replace (node // { bindings = newBindings; })
-    else
-      ast;
+      if isLet node && newBindings == [] then node.body
+      else node // { bindings = newBindings; }
+    );
 }
