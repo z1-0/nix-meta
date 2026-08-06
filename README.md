@@ -4,6 +4,8 @@
 
 `nix-meta` embeds metadata as an attribute set under a `_meta` marker in a Nix expression and traverses the expression to find, update, or remove it.
 
+Anything can live in \_meta: description, license, maintainers, platforms, changelog, whatever a package and its consumers need to know. The type and shape are up to you.
+
 Built on [nix-ast](https://github.com/z1-0/nix-ast).
 
 ## Usage
