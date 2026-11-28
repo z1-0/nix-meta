@@ -2,7 +2,7 @@
 
 let
   inherit (nix-ast.lib) eval match syntax toAST;
-  inherit (syntax) mkNamedVar mkStaticKey isStaticKey isLet;
+  inherit (syntax) isLet isStaticKey mkAssert mkLet mkNamedVar mkSelect mkSet mkStaticKey mkWith;
 
   KEY = "_meta";
 
@@ -18,13 +18,40 @@ let
       _ = _: false;
     };
 
-  # Value of the first `_meta` binding in a container node (null if none)
-  firstMeta =
-    node:
+  # Expression that evaluates the first `_meta` of `ast` in the lexical scope
+  # around it, so `_meta` can reference `let`, `with`, and `assert` bindings.
+  #
+  # Returns null when there is no `_meta`. Lambda layers are dropped: their
+  # parameters have no value until the module is called, so `_meta` cannot
+  # depend on them.
+  metaExpr =
+    ast:
     let
-      metas = builtins.filter isMetaBinding node.bindings;
+      descend = wrap: body:
+        let expr = metaExpr body; in
+        if expr == null then null else wrap expr;
     in
-    if metas == [] then null else (builtins.head metas).value;
+    match ast {
+      # Select from the set itself: `rec` bindings stay in scope, and other
+      # attributes are left unevaluated.
+      Set = { recursive, bindings, ... }:
+        let metas = builtins.filter isMetaBinding bindings; in
+        if metas == [] then null
+        else mkSelect null (mkSet recursive bindings) (builtins.head metas).attrPath;
+
+      # A Let that holds `_meta` is the container: evaluate the binding's
+      # value with the let's own (recursive) bindings in scope.
+      Let = { bindings, body, ... }:
+        if builtins.any isMetaBinding bindings then
+          mkLet bindings (builtins.head (builtins.filter isMetaBinding bindings)).value
+        else descend (x: mkLet bindings x) body;
+
+      With = { namespace, body, ... }: descend (x: mkWith namespace x) body;
+      Assert = { cond, body, ... }: descend (x: mkAssert cond x) body;
+      Abs = { body, ... }: descend (x: x) body;
+
+      _ = _: null;
+    };
 
   # Replace existing `_meta` bindings, or append a new one
   setMeta =
@@ -85,15 +112,12 @@ nix-ast.lib // {
   get =
     pkgs: asts:
     let
-      # Extract _meta nodes from all ASTs (null if absent)
-      metas = map (ast:
-        let ctx = findTopContainerCtx ast; in
-        if ctx == null then null else firstMeta ctx.node
-      ) asts;
+      # Expressions that evaluate each `_meta` in its own lexical scope
+      exprs = map metaExpr asts;
 
-      # Filter out non-null nodes for batch eval
-      nonNullASTs = builtins.filter (m: m != null) metas;
-      evaluated = if nonNullASTs == [] then [] else eval pkgs nonNullASTs;
+      # Filter out non-null expressions for batch eval
+      nonNullExprs = builtins.filter (m: m != null) exprs;
+      evaluated = if nonNullExprs == [] then [] else eval pkgs nonNullExprs;
 
       # Rebuild original order by slotting eval results into non-null positions
       zipMetas = ms: evs:
@@ -107,7 +131,7 @@ nix-ast.lib // {
         else
           [ (builtins.head evs) ] ++ zipMetas tailMs (builtins.tail evs);
     in
-    zipMetas metas evaluated;
+    zipMetas exprs evaluated;
 
   /**
     Update the first `_meta` binding in the AST.

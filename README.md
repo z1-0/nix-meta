@@ -50,6 +50,8 @@ get :: pkgs -> [AST] -> [a | null]
 
 For each AST, find and evaluate the first `_meta` binding.
 
+The value is evaluated in the lexical scope around it, so it can reference `let`, `with`, and `assert` bindings. Lambda parameters are the exception: a module behind `{ ... }:` has no argument values, so `_meta` cannot depend on them.
+
 `get` returns one element per input AST, in the same order: `null` where an AST has no `_meta`.
 
 ```nix

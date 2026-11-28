@@ -1,19 +1,47 @@
 # Pure Nix unit tests for nix-meta (no IFD).
 #
-# `get` runs against a second lib instance with a mocked `eval` that returns
-# the metadata AST unchanged, so tests exercise the find/zip/order logic
-# without building the nix-ast CLI. e2e.nix covers the real parse/eval/render
-# pipeline.
+# `get` runs against a second lib instance with a mocked `eval` that resolves
+# the scope-preserving expressions `get` builds back to the metadata ASTs, so
+# tests exercise the find/zip/order logic without building the nix-ast CLI.
+# integration.nix covers the real parse/eval/render pipeline.
 #
 # Returns the failures (runTests) for the test flake to report.
 { lib, pkgs }:
 
 let
-  inherit (lib) syntax toAST;
-  inherit (syntax) mkNamedVar mkStaticKey mkLet mkWith mkAssert mkAbs mkParam mkSym mkBool mkInt mkSet;
+  inherit (lib) match syntax toAST;
+  inherit (syntax) isStaticKey mkNamedVar mkStaticKey mkLet mkWith mkAssert mkAbs mkParam mkSym mkBool mkInt mkSet;
+
+  isMetaBinding =
+    binding:
+    match binding {
+      NamedVar = { attrPath, ... }:
+        attrPath != [ ]
+        && (let h = builtins.head attrPath; in isStaticKey h && h.contents == "_meta");
+      _ = _: false;
+    };
+
+  # Mock eval: unwrap let/with/assert and read `_meta` from the selected set.
+  # Unit fixtures use plain `_meta` (no dotted path), so the select path is
+  # always just `_meta`.
+  resolve =
+    ast:
+    match ast {
+      Select = { expr, ... }:
+        match expr {
+          Set = { bindings, ... }:
+            let metas = builtins.filter isMetaBinding bindings; in
+            if metas == [] then null else (builtins.head metas).value;
+          _ = _: ast;
+        };
+      Let = { body, ... }: resolve body;
+      With = { body, ... }: resolve body;
+      Assert = { body, ... }: resolve body;
+      _ = _: ast;
+    };
 
   # lib instance with a mock eval: `get` results equal the metadata ASTs
-  mockAst = { lib = lib // { eval = pkgs: asts: asts; }; };
+  mockAst = { lib = lib // { eval = pkgs: asts: map resolve asts; }; };
   mock = import ../default.nix { nix-ast = mockAst; };
 
   inherit (pkgs.lib.debug) runTests;

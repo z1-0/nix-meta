@@ -16,6 +16,44 @@ let
   letWrapper = pkgs.writeText "let-wrapper.nix" "let x = 1; in { a = 1; }";
   scalar = pkgs.writeText "scalar.nix" "42";
 
+  # `_meta` values that reference the scope around them.
+  letScope = pkgs.writeText "let-scope.nix" ''
+    let
+      label = "prod";
+    in
+    {
+      _meta = { region = label; };
+      region = label;
+    }
+  '';
+  letMeta = pkgs.writeText "let-meta.nix" ''
+    let
+      label = "prod";
+      _meta = { region = label; };
+    in
+    { region = label; }
+  '';
+  withScope = pkgs.writeText "with-scope.nix" ''
+    with { label = "prod"; };
+    {
+      _meta = { region = label; };
+      region = label;
+    }
+  '';
+  recScope = pkgs.writeText "rec-scope.nix" ''
+    rec {
+      label = "prod";
+      _meta = { region = label; };
+      region = label;
+    }
+  '';
+  absScope = pkgs.writeText "abs-scope.nix" ''
+    { label }: {
+      _meta = { region = "prod"; };
+      region = label;
+    }
+  '';
+
   parse1 = f: builtins.head (parse pkgs [ f ]);
   render1 = ast: builtins.head (render pkgs [ ast ]);
   get1 = ast: builtins.head (get pkgs [ ast ]);
@@ -28,5 +66,12 @@ runTests {
     test_integration_remove_render_reparse = test (get1 (parse1 (render1 (remove (parse1 sample))))) null;
     test_integration_set_through_let_wrapper = test (get1 (parse1 (render1 (set { w = 2; } (parse1 letWrapper))))) { w = 2; };
     test_integration_noop_on_scalar = test (get1 (set { w = 2; } (parse1 scalar))) null;
+
+    # `_meta` is evaluated in its surrounding scope, not in isolation.
+    test_integration_meta_uses_let_scope = test (get1 (parse1 letScope)) { region = "prod"; };
+    test_integration_meta_in_let = test (get1 (parse1 letMeta)) { region = "prod"; };
+    test_integration_meta_uses_with_scope = test (get1 (parse1 withScope)) { region = "prod"; };
+    test_integration_meta_uses_rec_scope = test (get1 (parse1 recScope)) { region = "prod"; };
+    test_integration_meta_in_lambda = test (get1 (parse1 absScope)) { region = "prod"; };
 
 }
