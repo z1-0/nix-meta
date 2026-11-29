@@ -2,7 +2,7 @@
 
 let
   inherit (nix-ast.lib) eval match syntax toAST;
-  inherit (syntax) isLet isStaticKey mkAssert mkLet mkNamedVar mkSelect mkSet mkStaticKey mkWith;
+  inherit (syntax) isLet isStaticKey mkLet mkNamedVar mkSelect mkSet mkStaticKey mkWith;
 
   KEY = "_meta";
 
@@ -18,12 +18,9 @@ let
       _ = _: false;
     };
 
-  # Expression that evaluates the first `_meta` of `ast` in the lexical scope
-  # around it, so `_meta` can reference `let`, `with`, and `assert` bindings.
-  #
-  # Returns null when there is no `_meta`. Lambda layers are dropped: their
-  # parameters have no value until the module is called, so `_meta` cannot
-  # depend on them.
+  # Expression that evaluates the first `_meta` of `ast` in its surrounding
+  # lexical scope. Returns null when there is no `_meta`. Lambda layers are
+  # dropped: parameters have no value until the module is called.
   metaExpr =
     ast:
     let
@@ -32,22 +29,24 @@ let
         if expr == null then null else wrap expr;
     in
     match ast {
-      # Select from the set itself: `rec` bindings stay in scope, and other
-      # attributes are left unevaluated.
+      # Select from the set itself: `rec` bindings stay in scope, other
+      # attributes stay unevaluated.
       Set = { recursive, bindings, ... }:
         let metas = builtins.filter isMetaBinding bindings; in
         if metas == [] then null
         else mkSelect null (mkSet recursive bindings) (builtins.head metas).attrPath;
 
-      # A Let that holds `_meta` is the container: evaluate the binding's
-      # value with the let's own (recursive) bindings in scope.
+      # A Let holding `_meta` is the container: evaluate that binding with the
+      # let's own (recursive) bindings in scope.
       Let = { bindings, body, ... }:
         if builtins.any isMetaBinding bindings then
           mkLet bindings (builtins.head (builtins.filter isMetaBinding bindings)).value
         else descend (x: mkLet bindings x) body;
 
       With = { namespace, body, ... }: descend (x: mkWith namespace x) body;
-      Assert = { cond, body, ... }: descend (x: mkAssert cond x) body;
+      # `assert` binds no names, and re-wrapping it would force its condition,
+      # which may reference a dropped lambda param, so only the body is walked.
+      Assert = { body, ... }: descend (x: x) body;
       Abs = { body, ... }: descend (x: x) body;
 
       _ = _: null;
@@ -66,7 +65,7 @@ let
     };
 
   # Peels wrapper layers (let/with/assert/abs) down to the metadata container.
-  # Returns { node, restructure } where restructure re-wraps the result.
+  # Returns { node, restructure }, where restructure re-wraps the result.
   findTopContainerCtx =
     ast:
     let
@@ -112,14 +111,14 @@ nix-ast.lib // {
   get =
     pkgs: asts:
     let
-      # Expressions that evaluate each `_meta` in its own lexical scope
+      # One scope-preserving expression per input AST (null when it has no `_meta`)
       exprs = map metaExpr asts;
 
-      # Filter out non-null expressions for batch eval
+      # Batch-evaluate only the non-null expressions
       nonNullExprs = builtins.filter (m: m != null) exprs;
       evaluated = if nonNullExprs == [] then [] else eval pkgs nonNullExprs;
 
-      # Rebuild original order by slotting eval results into non-null positions
+      # Rebuild input order, putting results back into non-null slots
       zipMetas = ms: evs:
         if ms == [] then [] else
         let
@@ -134,7 +133,7 @@ nix-ast.lib // {
     zipMetas exprs evaluated;
 
   /**
-    Update the first `_meta` binding in the AST.
+    Update every `_meta` binding in the AST.
 
     When there is none, add `_meta` to the first binding container.
 
@@ -144,7 +143,7 @@ nix-ast.lib // {
   set = meta: ast: withContainer ast (node: setMeta (toAST meta) node);
 
   /**
-    Remove the first `_meta` binding in the AST.
+    Remove every `_meta` binding from the AST.
 
     # Type
     remove :: AST -> AST
@@ -153,7 +152,7 @@ nix-ast.lib // {
     ast:
     withContainer ast (node:
       let newBindings = builtins.filter (b: !isMetaBinding b) node.bindings; in
-      # Safety: if a Let expression loses all bindings, return its body directly to avoid an empty "let in"
+      # A Let without bindings is invalid Nix; return its body instead
       if isLet node && newBindings == [] then node.body
       else node // { bindings = newBindings; }
     );

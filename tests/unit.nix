@@ -1,9 +1,8 @@
 # Pure Nix unit tests for nix-meta (no IFD).
 #
-# `get` runs against a second lib instance with a mocked `eval` that resolves
-# the scope-preserving expressions `get` builds back to the metadata ASTs, so
-# tests exercise the find/zip/order logic without building the nix-ast CLI.
-# integration.nix covers the real parse/eval/render pipeline.
+# `get` runs against a second lib instance whose `eval` is mocked to unwrap the
+# scope-preserving expressions and return the metadata ASTs. That covers
+# find/zip/order only; real scope evaluation is covered by integration.nix.
 #
 # Returns the failures (runTests) for the test flake to report.
 { lib, pkgs }:
@@ -22,8 +21,7 @@ let
     };
 
   # Mock eval: unwrap let/with/assert and read `_meta` from the selected set.
-  # Unit fixtures use plain `_meta` (no dotted path), so the select path is
-  # always just `_meta`.
+  # Fixtures use plain `_meta`, so the select path is always just `_meta`.
   resolve =
     ast:
     match ast {
@@ -40,7 +38,7 @@ let
       _ = _: ast;
     };
 
-  # lib instance with a mock eval: `get` results equal the metadata ASTs
+  # lib instance with a mock eval, so `get` returns metadata ASTs directly
   mockAst = { lib = lib // { eval = pkgs: asts: map resolve asts; }; };
   mock = import ../default.nix { nix-ast = mockAst; };
 
@@ -91,7 +89,7 @@ runTests {
     test_set_through_abs = test (get [ (mock.set m absA) ]) [ (toAST m) ];
     test_set_deep_nested = test (get [ (mock.set m deep) ]) [ (toAST m) ];
     test_set_let_fallback_container = test (get [ (mock.set m letFallback) ]) [ (toAST m) ];
-    # toAST rejects functions and derivations (set stays lazy, so test toAST directly)
+    # toAST rejects functions and derivations (the set stays lazy, so the test calls toAST directly)
     test_set_throws_on_function_meta = assertThrows (toAST (x: x));
     test_set_throws_on_derivation_meta = assertThrows (toAST (builtins.derivation { name = "x"; builder = "/bin/false"; system = "x86_64-linux"; }));
 

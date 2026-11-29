@@ -1,8 +1,6 @@
 # Integration tests through the real nix-ast pipeline (parse/eval/render).
 #
-# These tests use IFD and build the nix-ast CLI, so they run slower than
-# tests.nix; skip them when you only want the pure unit tests.
-#
+# These use IFD and build the nix-ast CLI, so they are slower than unit.nix.
 # Returns the failures (runTests) for the test flake to report.
 { lib, pkgs }:
 
@@ -53,6 +51,10 @@ let
       region = label;
     }
   '';
+  # `assert` condition uses a lambda param. The condition must not be forced.
+  assertScope = pkgs.writeText "assert-scope.nix" ''
+    { stdenv }: assert stdenv.isLinux; { _meta = { region = "prod"; }; }
+  '';
 
   parse1 = f: builtins.head (parse pkgs [ f ]);
   render1 = ast: builtins.head (render pkgs [ ast ]);
@@ -73,5 +75,8 @@ runTests {
     test_integration_meta_uses_with_scope = test (get1 (parse1 withScope)) { region = "prod"; };
     test_integration_meta_uses_rec_scope = test (get1 (parse1 recScope)) { region = "prod"; };
     test_integration_meta_in_lambda = test (get1 (parse1 absScope)) { region = "prod"; };
+    # The condition is never forced, so an assert on a lambda param still yields metadata.
+    test_integration_assert_param_not_forced = test (get1 (parse1 assertScope)) { region = "prod"; };
+    test_integration_assert_does_not_break_batch = test (get pkgs (parse pkgs [ assertScope sample ])) [ { region = "prod"; } { v = 1; } ];
 
 }
