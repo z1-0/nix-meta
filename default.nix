@@ -20,6 +20,8 @@ let
 
   KEY = "_meta";
 
+  # --- bindings -------------------------------------------------------------
+
   isMetaBinding =
     binding:
     match binding {
@@ -36,16 +38,39 @@ let
 
   scopeBindings = bindings: builtins.filter (b: !isMetaBinding b) bindings;
 
+  # Replace every `_meta' binding with one carrying `meta', at the position of
+  # the first. `set' and `get' both need this: it is how a set of merged
+  # definitions becomes a single binding again.
+  foldMetaBindings =
+    meta: bindings:
+    let
+      walked = builtins.foldl' (
+        acc: b:
+        if !(isMetaBinding b) then
+          acc // { out = acc.out ++ [ b ]; }
+        else if acc.seen then
+          acc
+        else
+          acc
+          // {
+            seen = true;
+            out = acc.out ++ [ (mkNamedVar [ (mkStaticKey KEY) ] meta) ];
+          }
+      ) { seen = false; out = [ ]; } bindings;
+    in
+    walked.out;
+
   # --- key text -------------------------------------------------------------
 
-  # Text of one part of a string node; null when it interpolates.
+  # Text of one part of a string node. `onAntiquoted' decides what an
+  # interpolation yields: null means "not a literal".
   partText =
-    p:
+    onAntiquoted: p:
     match p {
       Plain = { contents, ... }:
         if builtins.isString contents then contents else stringText contents;
       EscapedNewline = _: "";
-      Antiquoted = _: null;
+      Antiquoted = { contents, ... }: onAntiquoted contents;
     };
 
   stringText =
@@ -58,7 +83,7 @@ let
 
   concatText =
     parts:
-    let texts = map partText parts; in
+    let texts = map (partText (_: null)) parts; in
     if builtins.any (t: t == null) texts then null else builtins.concatStringsSep "" texts;
 
   # The literal string a key names, or null when it only exists at run time.
@@ -68,21 +93,16 @@ let
     if key.tag == "StaticKey" then
       key.contents
     else
-      match key.contents {
-        Plain = { contents, ... }: if builtins.isString contents then contents else stringText contents;
-        EscapedNewline = _: "";
-        Antiquoted = { contents, ... }:
-          if contents.tag == "Str" then stringText contents.contents else null;
-      };
+      partText (c: if c.tag == "Str" then stringText c.contents else null) key.contents;
 
-  # Identity of a key as Nix compares it: a literal is its text, anything else
-  # is the written expression.
-  keyId =
-    key:
-    let lit = literalKey key; in
-    if lit != null then "s:${lit}" else "d:${builtins.toJSON key}";
+  # One segment of a key path: the string it names and whether it was written as
+  # a dynamic key. Nix rejects two definitions that share a dynamic segment.
+  toSegment = key: {
+    name = literalKey key;
+    dynamic = literalKey key == null;
+  };
 
-  isDynamicId = id: builtins.substring 0 2 id == "d:";
+  staticSegment = name: { inherit name; dynamic = false; };
 
   # Expression evaluating to the string a key names.
   keyExpr =
@@ -130,28 +150,40 @@ let
 
   showPath = path: builtins.concatStringsSep "." ([ KEY ] ++ path);
 
+  # Merge two sets the way Nix merges duplicate definitions: keys defined on both
+  # sides merge recursively. The result is `rec' only when the first definition
+  # was, because that is the scope its bindings were written in.
+  mergeSets =
+    left: right:
+    builtins.foldl' (
+      acc: b:
+      if b.tag == "NamedVar" && builtins.all (k: k.tag == "StaticKey") b.attrPath then
+        insert (map (k: staticSegment k.contents) b.attrPath) b.value acc
+      else
+        acc // { bindings = acc.bindings ++ [ b ]; }
+    ) left right.bindings;
+
   # Duplicate definitions merge when both values are sets, and are an error
   # otherwise, exactly as Nix treats them.
   mergeLeaf =
     path: left: right:
     if left.tag == "Set" && right.tag == "Set" then
-      mkSet (left.recursive || right.recursive) (left.bindings ++ right.bindings)
+      mergeSets left right
     else
       throw ''
         nix-meta: `${showPath path}' is defined more than once and the values are not both attribute sets.
         Nix rejects the same definition, so fix the file rather than relying on one value winning.
       '';
 
-  # Place one binding into the set being built. `names' are the resolved key
-  # strings, `ids' their identities, `acc' the set built so far.
+  # Place one binding into the set being built. `segments' are the resolved key
+  # segments, `acc' the set built so far.
   insert =
-    ids: names: value: acc:
+    segments: value: acc:
     let
       bindings = if acc == null then [ ] else acc.bindings;
       recursive = if acc == null then false else acc.recursive;
-      k = builtins.head names;
-      rest = builtins.tail names;
-      restIds = builtins.tail ids;
+      k = (builtins.head segments).name;
+      rest = builtins.tail segments;
       sameKey =
         b:
         b.tag == "NamedVar"
@@ -162,20 +194,19 @@ let
         if !(sameKey b) then
           b
         else if rest == [ ] then
-          b // { value = mergeLeaf names b.value value; }
+          b // { value = mergeLeaf (map (s: s.name) segments) b.value value; }
         # A scalar cannot grow a nested key. Nix rejects that definition, and
         # silently replacing the scalar would drop data and turn `enable = false'
         # into a truthy set, which is the failure this whole change is about.
         else if b.value.tag != "Set" then
           throw ''
-            nix-meta: `${showPath names}' is added under a value that is not an attribute set.
+            nix-meta: `${showPath (map (s: s.name) segments)}' is added under a value that is not an attribute set.
             Nix rejects the same definition, so fix the file rather than relying on the scalar being replaced.
           ''
         else
           b
           // {
-            value = insert restIds rest value b.value
-              // { recursive = b.value.recursive; };
+            value = insert rest value b.value;
           };
       has = builtins.any sameKey bindings;
     in
@@ -184,93 +215,99 @@ let
     else if rest == [ ] then
       mkSet recursive (bindings ++ [ (mkNamedVar [ (mkStaticKey k) ] value) ])
     else
-      mkSet recursive (bindings ++ [ (mkNamedVar [ (mkStaticKey k) ] (insert restIds rest value null)) ]);
+      mkSet recursive (bindings ++ [ (mkNamedVar [ (mkStaticKey k) ] (insert rest value null)) ]);
 
   # Nix rejects a repeated dynamic key: `_meta.${k}.y' and `_meta.${k}.z' is an
   # error, while `_meta.${k}' next to `_meta.${j}' is fine. Comparing every pair
   # by the key it resolves to follows that, and covers a dynamic key colliding
   # with a static one in either order.
+  #
+  # The reported path is the whole prefix up to and including the segment written
+  # as a dynamic key on both sides, so a nested collision names where it happens
+  # (`_meta.a.s') rather than the first segment.
   checkDynamic =
-    names: ids:
+    paths:
     let
-      n = builtins.length names;
+      n = builtins.length paths;
       idx = builtins.genList (i: i) n;
       pairs = builtins.concatMap (i: map (j: { inherit i j; }) (builtins.filter (j: j > i) idx)) idx;
 
-      collides =
+      collision =
         p:
         let
           go =
-            as: bs: xs: ys:
+            prefix: as: bs:
             if as == [ ] || bs == [ ] then
               null
-            else if builtins.head as != builtins.head bs then
+            else if (builtins.head as).name != (builtins.head bs).name then
               null
-            else if isDynamicId (builtins.head xs) || isDynamicId (builtins.head ys) then
-              builtins.head as
             else
-              go (builtins.tail as) (builtins.tail bs) (builtins.tail xs) (builtins.tail ys);
+              let here = prefix ++ [ (builtins.head as).name ]; in
+              if (builtins.head as).dynamic || (builtins.head bs).dynamic then
+                here
+              else
+                go here (builtins.tail as) (builtins.tail bs);
         in
-        go
-          (builtins.elemAt names p.i)
-          (builtins.elemAt names p.j)
-          (builtins.elemAt ids p.i)
-          (builtins.elemAt ids p.j);
+        go [ ] (builtins.elemAt paths p.i) (builtins.elemAt paths p.j);
 
-      hits = builtins.filter (p: collides p != null) pairs;
+      # First collision in pair order, so the message is stable.
+      firstHit = builtins.foldl' (acc: p: if acc != null then acc else collision p) null pairs;
     in
-    if hits == [ ] then
+    if firstHit == null then
       null
     else
       throw ''
-        nix-meta: the key `${collides (builtins.head hits)}' is written as a dynamic key more than once under `_meta'.
+        nix-meta: `${showPath firstHit}' is written as a dynamic key more than once under `_meta'.
         Nix rejects a repeated dynamic key, so fix the file rather than relying on one value winning.
       '';
 
   # --- assembling -----------------------------------------------------------
 
-  zipWith3 =
-    f: xs: ys: zs:
-    if xs == [ ] then
-      [ ]
-    else
-      [ (f (builtins.head xs) (builtins.head ys) (builtins.head zs)) ]
-      ++ zipWith3 f (builtins.tail xs) (builtins.tail ys) (builtins.tail zs);
-
-  # The `_meta' value a container describes. `names' are the resolved key
-  # strings per binding, `ids' their identities, `items' the flattened bindings;
-  # a path of `[ ]' is a plain `_meta = value;'.
+  # The `_meta' value a container describes. `paths' are the resolved key
+  # segments per binding, `items' the flattened bindings; a path of `[ ]' is a
+  # plain `_meta = value;'.
+  #
+  # Definitions merge in source order. The merged set is `rec' only when the
+  # first definition was, because that is the scope its bindings were written
+  # in: `{ _meta = rec { a = 1; }; _meta = { b = a; }; }' resolves `a', while
+  # the same two lines swapped do not. Nix behaves the same way.
   buildMeta =
-    names: ids: items:
+    paths: items:
     let
-      triples = zipWith3 (n: i: item: { keyName = n; keyId = i; inherit (item) path value; }) names ids items;
-      plain = builtins.filter (p: p.path == [ ]) triples;
-      keyed = builtins.filter (p: p.path != [ ]) triples;
+      triples = builtins.genList (
+        i:
+        let item = builtins.elemAt items i; in
+        { segments = builtins.elemAt paths i; inherit (item) path value; }
+      ) (builtins.length items);
 
-      # A plain value is the starting point, so a `rec' set keeps its scope and
-      # its bindings still merge with the dotted keys that follow.
-      start =
-        if plain == [ ] then
-          null
-        else if builtins.length plain > 1 then
-          throw ''
-            nix-meta: `_meta' is defined as a plain value more than once.
-            Nix rejects the same definition, so fix the file.
-          ''
+      firstRecursive =
+        if triples == [ ] then
+          false
         else
-          (builtins.head plain).value;
+          let first = builtins.head triples; in
+          first.path == [ ] && first.value.tag == "Set" && first.value.recursive;
 
-      built =
-        if start != null && start.tag != "Set" && keyed != [ ] then
-          throw ''
-            nix-meta: `_meta' is set to a value that is not an attribute set, and keys are added to it.
-            Nix rejects the same definition, so fix the file.
-          ''
+      emptySet = mkSet firstRecursive [ ];
+
+      step =
+        acc: p:
+        if p.path == [ ] then
+          if p.value.tag == "Set" then
+            mergeSets (if acc == null then emptySet else acc) p.value
+          else if acc != null || builtins.length triples > 1 then
+            throw ''
+              nix-meta: `_meta' is set to a value that is not an attribute set, and other definitions add to it.
+              Nix rejects the same definition, so fix the file.
+            ''
+          else
+            p.value
         else
-          builtins.foldl' (acc: p: insert p.keyId p.keyName p.value acc) start keyed;
+          insert p.segments p.value (if acc == null then emptySet else acc);
+
+      built = builtins.foldl' step null triples;
     in
     # `seq' forces the duplicate check even when `built' is lazy.
-    builtins.seq (checkDynamic names ids) (
+    builtins.seq (checkDynamic paths) (
       if built != null then
         built
       else
@@ -302,25 +339,6 @@ let
         let kept = scopeBindings bindings; in
         if kept == [ ] then inner else mkLet kept inner;
 
-      foldMeta =
-        bindings: merged:
-        let
-          walked = builtins.foldl' (
-            acc: b:
-            if !(isMetaBinding b) then
-              acc // { out = acc.out ++ [ b ]; }
-            else if acc.seen then
-              acc
-            else
-              acc
-              // {
-                seen = true;
-                out = acc.out ++ [ (mkNamedVar [ (mkStaticKey KEY) ] merged) ];
-              }
-          ) { seen = false; out = [ ]; } bindings;
-        in
-        walked.out;
-
       container =
         recursive: bindings:
         let
@@ -330,7 +348,7 @@ let
         {
           keys = if recursive then scoped bindings keysOf else keysOf;
           inherit items;
-          build = merged: mkSelect null (mkSet recursive (foldMeta bindings merged)) [ (mkStaticKey KEY) ];
+          build = merged: mkSelect null (mkSet recursive (foldMetaBindings merged bindings)) [ (mkStaticKey KEY) ];
         };
     in
     match ast {
@@ -342,7 +360,8 @@ let
 
       Let = { bindings, body, ... }:
         if metaBindings bindings != [ ] then
-          (container true bindings) // { build = merged: mkLet (foldMeta bindings merged) (mkSym KEY); }
+          (container true bindings)
+          // { build = merged: mkLet (foldMetaBindings merged bindings) (mkSym KEY); }
         else
           descend (x: mkLet bindings x) body;
 
@@ -357,6 +376,37 @@ let
   # literal is known here; only a variable key has to be resolved, and that is
   # the case that costs an extra IFD.
   needsEval = ctx: builtins.any (item: builtins.any (k: literalKey k == null) item.path) ctx.items;
+
+  # Peels wrapper layers (let/with/assert/abs) down to the metadata container.
+  # Returns null when the AST has nowhere to put a binding.
+  findTopContainerCtx =
+    ctxAst:
+    let
+      identity = { node = ctxAst; restructure = x: x; };
+
+      processWrapper =
+        body:
+        let res = findTopContainerCtx body; in
+        if res == null then null
+        else { node = res.node; restructure = x: ctxAst // { body = res.restructure x; }; };
+    in
+    match ctxAst {
+      Set = _: identity;
+      Let = { body, ... }:
+        if builtins.any isMetaBinding ctxAst.bindings then
+          identity
+        else
+          let res = processWrapper body; in if res == null then identity else res;
+      With = { body, ... }: processWrapper body;
+      Assert = { body, ... }: processWrapper body;
+      Abs = { body, ... }: processWrapper body;
+      _ = _: null;
+    };
+
+  # Apply `f' to the metadata container of `ast', rebuilding the wrapper layers.
+  withContainer = f: ast:
+    let ctx = findTopContainerCtx ast; in
+    if ctx == null then ast else ctx.restructure (f ctx.node);
 in
 
 nix-ast.lib // {
@@ -385,34 +435,49 @@ nix-ast.lib // {
       toEval = builtins.filter needsEval live;
       evaluated = if toEval == [ ] then [ ] else eval pkgs (map (c: c.keys) toEval);
 
-      # Attach the resolved key names to each context, in order.
-      withNames = builtins.foldl' (
+      # Attach the resolved key segments to each context, in order. A key that
+      # needed evaluation keeps its resolved name but stays marked dynamic, so
+      # the duplicate check sees it the way Nix does.
+      withPaths = builtins.foldl' (
         acc: c:
         if c == null then
           acc // { out = acc.out ++ [ null ]; }
         else if needsEval c then
+          let resolved = builtins.elemAt evaluated acc.live; in
           acc
           // {
             live = acc.live + 1;
-            out = acc.out ++ [ (c // { names = builtins.elemAt evaluated acc.live; }) ];
-          }
-        else
-          acc
-          // {
             out =
               acc.out
               ++ [
                 (c
                   // {
-                    names = map (item: map (k: let l = literalKey k; in if l == null then keyId k else l) item.path) c.items;
+                    paths = builtins.genList (
+                      i:
+                      let
+                        keys = (builtins.elemAt c.items i).path;
+                        names = builtins.elemAt resolved i;
+                      in
+                      builtins.genList (
+                        j: {
+                          name = builtins.elemAt names j;
+                          dynamic = literalKey (builtins.elemAt keys j) == null;
+                        }
+                      ) (builtins.length keys)
+                    ) (builtins.length c.items);
                   })
               ];
+          }
+        else
+          acc
+          // {
+            out = acc.out ++ [ (c // { paths = map (item: map toSegment item.path) c.items; }) ];
           }
       ) { live = 0; out = [ ]; } ctxs;
 
       built = map (
-        c: if c == null then null else c.build (buildMeta c.names (map (item: map keyId item.path) c.items) c.items)
-      ) withNames.out;
+        c: if c == null then null else c.build (buildMeta c.paths c.items)
+      ) withPaths.out;
 
       selections = builtins.filter (x: x != null) built;
       values = if selections == [ ] then [ ] else eval pkgs selections;
@@ -444,57 +509,16 @@ nix-ast.lib // {
     let
       setMeta =
         metaAST: node:
-        let
-          walked = builtins.foldl' (
-            acc: b:
-            if !(isMetaBinding b) then
-              acc // { out = acc.out ++ [ b ]; }
-            else if acc.seen then
-              acc
-            else
-              acc
-              // {
-                seen = true;
-                out = acc.out ++ [ (mkNamedVar [ (mkStaticKey KEY) ] metaAST) ];
-              }
-          ) { seen = false; out = [ ]; } node.bindings;
-        in
         node
         // {
           bindings =
             if builtins.any isMetaBinding node.bindings then
-              walked.out
+              foldMetaBindings metaAST node.bindings
             else
               node.bindings ++ [ (mkNamedVar [ (mkStaticKey KEY) ] metaAST) ];
         };
-
-      # Peels wrapper layers (let/with/assert/abs) down to the metadata container.
-      findTopContainerCtx =
-        ctxAst:
-        let
-          identity = { node = ctxAst; restructure = x: x; };
-
-          processWrapper = body:
-            let res = findTopContainerCtx body; in
-            if res == null then null
-            else { node = res.node; restructure = x: ctxAst // { body = res.restructure x; }; };
-        in
-        match ctxAst {
-          Set = _: identity;
-          Let = { body, ... }:
-            if builtins.any isMetaBinding ctxAst.bindings then identity
-            else let res = processWrapper body; in if res == null then identity else res;
-          With = { body, ... }: processWrapper body;
-          Assert = { body, ... }: processWrapper body;
-          Abs = { body, ... }: processWrapper body;
-          _ = _: null;
-        };
-
-      withContainer = f:
-        let ctx = findTopContainerCtx ast; in
-        if ctx == null then ast else ctx.restructure (f ctx.node);
     in
-    withContainer (node: setMeta (toAST meta) node);
+    withContainer (node: setMeta (toAST meta) node) ast;
 
   /**
     Remove every `_meta` binding from the AST.
@@ -504,36 +528,10 @@ nix-ast.lib // {
   */
   remove =
     ast:
-    let
-      findTopContainerCtx =
-        ctxAst:
-        let
-          identity = { node = ctxAst; restructure = x: x; };
-
-          processWrapper = body:
-            let res = findTopContainerCtx body; in
-            if res == null then null
-            else { node = res.node; restructure = x: ctxAst // { body = res.restructure x; }; };
-        in
-        match ctxAst {
-          Set = _: identity;
-          Let = { body, ... }:
-            if builtins.any isMetaBinding ctxAst.bindings then identity
-            else let res = processWrapper body; in if res == null then identity else res;
-          With = { body, ... }: processWrapper body;
-          Assert = { body, ... }: processWrapper body;
-          Abs = { body, ... }: processWrapper body;
-          _ = _: null;
-        };
-
-      withContainer = f:
-        let ctx = findTopContainerCtx ast; in
-        if ctx == null then ast else ctx.restructure (f ctx.node);
-    in
     withContainer (
       node:
       let newBindings = scopeBindings node.bindings; in
       # A Let without bindings is invalid Nix; return its body instead
       if isLet node && newBindings == [ ] then node.body else node // { bindings = newBindings; }
-    );
+    ) ast;
 }

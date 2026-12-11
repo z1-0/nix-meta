@@ -13,7 +13,9 @@
         pkgs = nixpkgs.legacyPackages.${system};
         lib = import ../default.nix { inherit nix-ast; };
         failures =
-          import ./unit.nix { inherit lib pkgs; } ++ import ./integration.nix { inherit lib pkgs; };
+          import ./unit.nix { inherit lib pkgs; }
+          ++ import ./integration.nix { inherit lib pkgs; }
+          ++ import ./differential.nix { inherit lib pkgs; };
       in
       {
         checks.tests = pkgs.runCommand "nix-meta-tests" {

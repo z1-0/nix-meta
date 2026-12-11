@@ -48,7 +48,9 @@ A `let` is a fallback container because an unused binding is harmless. `with p; 
 get :: pkgs -> [AST] -> [a | null]
 ```
 
-For each AST, find and evaluate the first `_meta` binding.
+For each AST, find and evaluate every `_meta` binding. Multiple bindings combine
+into one set, so `_meta.enable = false;` and `_meta = { enable = false; };` mean
+the same thing.
 
 The value is evaluated in the lexical scope around it, so it can reference `let`, `with`, and `assert` bindings. Lambda parameters are the exception: a module behind `{ ... }:` has no argument values, so `_meta` cannot depend on them.
 
@@ -65,7 +67,8 @@ meta.lib.get pkgs [ ast1 ast2 ]
 set :: a -> AST -> AST
 ```
 
-Attach metadata to an AST. If the AST already has `_meta`, `set` replaces it.
+Attach metadata to an AST. If the AST already has `_meta`, `set` replaces it,
+including keys added by dotted bindings.
 
 `set` returns the AST with the metadata embedded.
 
@@ -80,13 +83,13 @@ meta.lib.set { version = "1.0"; author = "me"; } ast
 remove :: AST -> AST
 ```
 
-Remove the first `_meta` binding from an AST.
+Remove every `_meta` binding from an AST.
 
 If a `let` expression loses its last binding this way, `remove` drops the `let` and returns its body (an empty `let ... in` is not valid Nix).
 
 ```nix
 meta.lib.remove ast
-# -> ast with first _meta removed
+# -> ast with every _meta binding removed
 ```
 
 ### Re-exports

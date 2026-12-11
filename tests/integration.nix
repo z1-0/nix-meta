@@ -142,9 +142,42 @@ let
   staticThenDyn = pkgs.writeText "static-then-dyn.nix" ''
     let k = "x"; in { _meta.x = { a = 1; }; _meta.''${k} = { b = 2; }; }
   '';
+  # A `with` around a scalar has nowhere to attach a binding: `get` returns null
+  # and `set`/`remove` leave the AST untouched.
+  withScalar = pkgs.writeText "with-scalar.nix" "with { a = 1; }; 42";
   # A plain set does not bind its own attributes, so a sibling key is undefined.
   nonRecSiblingKey = pkgs.writeText "non-rec-sibling-key.nix" ''
     { a = "enable"; _meta.''${a} = false; }
+  '';
+
+  # Two plain `_meta` sets merge key by key, the same as the dotted form.
+  twoPlain = pkgs.writeText "two-plain.nix" ''
+    { _meta = { a = 1; }; _meta = { b = 2; }; }
+  '';
+
+  # Repeated plain `_meta' definitions merge. Which one is `rec' decides the
+  # scope of the merged bindings, so the order matters, exactly as in Nix:
+  # `_meta = rec { a = 1; }; _meta = { b = a; };' resolves `a', the reverse
+  # leaves `a' undefined.
+  twoRec = pkgs.writeText "two-rec.nix" ''
+    { _meta = rec { a = 1; }; _meta = rec { b = 2; }; }
+  '';
+  recThenPlainUsesScope = pkgs.writeText "rec-then-plain-uses-scope.nix" ''
+    { _meta = rec { a = 1; }; _meta = { b = a; }; }
+  '';
+  recThenPlainSiblingResolves = pkgs.writeText "rec-then-plain-sibling-resolves.nix" ''
+    { _meta = rec { b = a; }; _meta = { a = 1; }; }
+  '';
+  # Two sets with `inherit' merge key by key; `inherit' has no key to flatten.
+  twoInherit = pkgs.writeText "two-inherit.nix" ''
+    let x = 1; y = 2; in { _meta = { inherit x; }; _meta = { inherit y; }; }
+  '';
+  # Duplicate keys across two plain sets merge recursively, and only sets merge.
+  twoPlainDeepMerge = pkgs.writeText "two-plain-deep-merge.nix" ''
+    { _meta = { a = { x = 1; }; }; _meta = { a = { y = 2; }; }; }
+  '';
+  twoPlainScalarConflict = pkgs.writeText "two-plain-scalar-conflict.nix" ''
+    { _meta = { a = 1; }; _meta = { a = 2; }; }
   '';
 
   parse1 = f: builtins.head (parse pkgs [ f ]);
@@ -159,6 +192,10 @@ runTests {
     test_integration_remove_render_reparse = test (get1 (parse1 (render1 (remove (parse1 sample))))) null;
     test_integration_set_through_let_wrapper = test (get1 (parse1 (render1 (set { w = 2; } (parse1 letWrapper))))) { w = 2; };
     test_integration_noop_on_scalar = test (get1 (set { w = 2; } (parse1 scalar))) null;
+    # `with p; 42` has no container: `get` is null and the AST is left alone.
+    test_integration_with_scalar_get_null = test (get1 (parse1 withScalar)) null;
+    test_integration_with_scalar_set_noop = test (render1 (set { w = 2; } (parse1 withScalar))) (render1 (parse1 withScalar));
+    test_integration_with_scalar_remove_noop = test (render1 (remove (parse1 withScalar))) (render1 (parse1 withScalar));
 
     # Dotted and repeated `_meta` bindings.
     test_integration_dotted_is_a_set = test (get1 (parse1 dottedOff)) { enable = false; };
@@ -208,6 +245,18 @@ runTests {
     # A plain set does not bind its own attributes, so this is an undefined
     # variable. It cannot be asserted here: the failure comes from the IFD build
     # and `tryEval` cannot catch that. Covered by the note in README.
+
+    # Repeated plain `_meta` definitions merge. The first one decides `rec`, so
+    # only these orders resolve; the reverse orders leave the binding undefined
+    # and fail in the IFD build, which `tryEval` cannot catch. Those live in the
+    # external differential script.
+    test_integration_two_rec_merge = test (get1 (parse1 twoRec)) { a = 1; b = 2; };
+    test_integration_rec_then_plain_uses_scope = test (get1 (parse1 recThenPlainUsesScope)) { a = 1; b = 1; };
+    test_integration_rec_then_plain_sibling_resolves = test (get1 (parse1 recThenPlainSiblingResolves)) { a = 1; b = 1; };
+    test_integration_two_inherit_merge = test (get1 (parse1 twoInherit)) { x = 1; y = 2; };
+    test_integration_two_plain_deep_merge = test (get1 (parse1 twoPlainDeepMerge)) { a = { x = 1; y = 2; }; };
+    test_integration_two_plain_scalar_conflict_throws = assertThrows (get1 (parse1 twoPlainScalarConflict));
+    test_integration_two_plain_merge = test (get1 (parse1 twoPlain)) { a = 1; b = 2; };
 
     # Order and null handling across a batch.
     test_integration_get_order = test (get pkgs (parse pkgs [ sample plain sample ])) [ { v = 1; } null { v = 1; } ];
